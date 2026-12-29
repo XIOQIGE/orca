@@ -1,0 +1,22 @@
+name: tmp link check
+on:
+  push:
+    branches: ['Jinwoo-H/tmp-link-check']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/install-node-dependencies
+        with: { cache-electron-package: 'true' }
+      - shell: bash
+        run: |
+          pnpm run build:packages
+          node config/scripts/electron-installation/platform-layout/install-electron-package-binary.mjs || true
+          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check
+        shell: pwsh
+        run: ./.rig/run.ps1
