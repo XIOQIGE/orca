@@ -1,0 +1,170 @@
+---
+name: tmp package build
+'on':
+  push:
+    branches:
+      - Jinwoo-H/tmp-package-build
+permissions:
+  contents: read
+env:
+  ORCA_INSTALL_PATHS: |
+    /*
+    !/*/
+    /.github/actions/
+    /config/
+    !/config/reliability-gates.jsonc
+    /mobile/pnpm-lock.yaml
+    /native/
+    /resources/build/icon.ico
+    /src/packages/
+    /src/shared/archives/
+    /src/shared/filesystem/
+    /src/shared/node-runtime/
+    /src/shared/remote-runtime/orcad-distribution/
+  ORCA_COMPAT_OLD_RELEASE: 1.4.304
+  ORCA_COMPAT_OLD_RELEASE_SHA512: GNKISpvfZtbN1Wu8F5V5NeJxEbJAypSKS/nDnoIk+0pybkJBxKDYPYJ3lVMvlZupdbzZJlciAAxTTtUmwH5J4g==
+jobs:
+  package:
+    name: package (windows)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Parallelize Windows checkout
+        shell: bash
+        run: git config --global checkout.workers 0
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout:
+            "${{ github.event_name == 'pull_request' && !github.event.repository.private
+            && env.ORCA_INSTALL_PATHS || '' }}"
+      - name: Complete checkout during dependency setup
+        id: full-source
+        if: github.event_name == 'pull_request' && !github.event.repository.private
+        background: true
+        shell: bash
+        run: bash .github/actions/install-node-dependencies/complete-checkout.sh
+      - name: Prepare pinned Rust toolchain
+        id: windows-toolchain
+        background: true
+        shell: bash
+        run: node config/scripts/native-build/windows/windows-rust-build-scope.mjs >>
+          "$GITHUB_OUTPUT"
+      - name: Resolve electron-builder download versions
+        id: eb-versions
+        shell: bash
+        run: node -p "const d = require('./package.json').devDependencies; 'versions=electron'
+          + d.electron + '-builder' + d['electron-builder']" >> "$GITHUB_OUTPUT"
+      - name: Cache electron-builder downloads
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: electron-builder-win-${{ steps.eb-versions.outputs.versions }}
+          restore-keys: 'electron-builder-win-electron
+
+            '
+      - uses: './.github/actions/install-node-dependencies'
+        id: deps
+        with:
+          restore-xterm-build: 'true'
+          defer-workspace-build: 'true'
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            mobile/pnpm-lock.yaml
+      - name: Build internal packages
+        id: workspace-packages
+        background: true
+        shell: bash
+        run: pnpm run build:packages
+      - wait: windows-toolchain
+      - uses: './.github/actions/prepare-windows-package-rust'
+        with:
+          restore-only: 'true'
+          toolchain: '${{ steps.windows-toolchain.outputs.toolchain }}'
+          app-version: '${{ steps.windows-toolchain.outputs.app-version }}'
+      - name: Build Windows helpers and test the agent hook
+        id: windows-rust
+        background: true
+        shell: bash
+        run: bash .github/actions/prepare-windows-package-rust/build.sh
+      - wait: workspace-packages
+      - uses: './.github/actions/prepare-native-runtime'
+        with:
+          native-runtime: node
+          node-version: '${{ steps.deps.outputs.node-version }}'
+          persist-native-cache: 'false'
+      - wait: full-source
+      - name: Install mobile dependencies and build the mobile web bundle
+        id: windows-mobile-bundle
+        background: true
+        shell: bash
+        run: |
+          (cd mobile && pnpm install --frozen-lockfile)
+          git diff --exit-code -- mobile/package.json mobile/pnpm-lock.yaml mobile/pnpm-workspace.yaml
+          node config/scripts/build/mobile-web-app/build-mobile-web-app-bundle.mjs
+      - name: Verify native computer providers
+        id: windows-providers
+        background: true
+        env:
+          ORCA_BACKGROUND_LAUNCH: '1'
+          ORCA_CI_MAIN_SOURCEMAPS: '0'
+        run: pnpm run verify:computer-native
+      - name: Build WSL guest
+        id: windows-wsl
+        background: true
+        env:
+          ORCA_CI_MAIN_SOURCEMAPS: '0'
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON config/scripts/remote-host-build/wsl-guest/build-wsl-guest.mjs
+      - name: Build CLI
+        id: windows-cli
+        background: true
+        env:
+          ORCA_CI_MAIN_SOURCEMAPS: '0'
+        run: node config/scripts/cli-build/build-cli.mjs && pnpm run prepare:cli-output
+      - wait: windows-rust
+      - uses: './.github/actions/desktop-rust-cache'
+        continue-on-error: true
+      - wait:
+          - windows-wsl
+          - windows-cli
+      - name: Build app package inputs
+        env:
+          ORCA_CI_MAIN_SOURCEMAPS: '0'
+        run:
+          pnpm run build:native && node config/scripts/development/launch/run-electron-vite-targets-in-parallel.mjs
+          && pnpm run verify:built-skills-cli && pnpm run build:web-from-renderer
+      - wait:
+          - windows-mobile-bundle
+          - windows-providers
+      - name: Prepare Electron native runtime
+        uses: './.github/actions/prepare-native-runtime'
+        with:
+          native-runtime: electron
+          node-version: '${{ steps.deps.outputs.node-version }}'
+      - name: Package unpacked app
+        env:
+          ORCA_REUSE_PREPARED_NATIVE_RUNTIME: '1'
+        run: pnpm exec electron-builder --config config/electron-builder.config.cjs
+          --dir
+      - name: Make two setups
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force setups | Out-Null
+          function Make($n){ pnpm exec electron-builder --config config/electron-builder.config.cjs --win nsis --publish never --prepackaged "$pwd/dist/win-unpacked"
+            if($LASTEXITCODE -ne 0){ exit $LASTEXITCODE }
+            Get-ChildItem dist/*setup*.exe | Select-Object -First 1 | Move-Item -Destination "setups/$n.exe" -Force }
+          Make 'after'
+          Copy-Item .rig/base.nsh config/nsis/orca-installer-hooks.nsh -Force
+          Make 'before'
+          Get-ChildItem setups | Format-Table Name,Length
+      - uses: actions/upload-artifact@v7
+        with:
+          name: setups
+          path: setups/*.exe
+          retention-days: 1
+          compression-level: 0
